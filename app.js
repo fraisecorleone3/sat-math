@@ -65,6 +65,9 @@ const MIXED_TYPES='Mixed types';
 const stemText=q=>(q.stem||'').replace(/\{\{img\}\}/g,' [figure] ').replace(/<[^>]+>/g,' ').replace(/\$/g,'');
 const shuffle=a=>{a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];}return a;};
 const slug=s=>(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().replace(/[^a-z0-9._-]/g,'');
+/* Every password set anywhere (tutor, students, resets) needs at least this many characters.
+   Existing shorter passwords still sign in: length is only checked when a password is set. */
+const PW_MIN=10;
 const toEmail=u=>u.includes('@')?u.trim().toLowerCase():slug(u)+'@'+DOMAIN;
 
 function toNum(v){
@@ -97,22 +100,90 @@ function isRight(q,given){
   if(given===undefined||given===null)return false;
   return q.type==='mcq'?Number(given)===q.correct:sprCorrect(given,q.answer);
 }
-/* ---------- figures: one JSON pack per skill in figures/, loaded on demand ---------- */
-const FIGS={};
-function figPack(sk){
-  if(!FIGS[sk])FIGS[sk]=fetch('figures/'+encodeURIComponent(sk)+'.json').then(r=>r.ok?r.json():{}).catch(()=>{delete FIGS[sk];return {};});
-  return FIGS[sk];
+/* ---------- answers and solutions ----------
+   Students never download answers with the questions: they live in the
+   question_keys table (tutor only). The database grades each submission
+   (submit_attempt) and stores per-question results in attempts.results.
+   After submission, solutions come from attempt_solutions(attempt id), only
+   for the questions of the student's own attempt. The tutor loads all keys. */
+const KEY_FIELDS=['correct','answer','steps','tip','methods'];
+const keyFields=k=>Object.fromEntries(KEY_FIELDS.map(f=>[f,k[f]]));
+const hasKey=q=>!!q&&(q.type==='mcq'?typeof q.correct==='number':q.answer!=null);
+const SOL=new Map(),SOL_DONE=new Set(),SOL_ERR=new Map(); // question id -> key; attempts fetched; attempts that failed
+function addSolutions(list){(list||[]).forEach(s=>SOL.set(s.question_id,keyFields(s)));}
+const withKey=q=>q&&!hasKey(q)&&SOL.has(q.id)?{...q,...SOL.get(q.id)}:q;
+/* was this question right in this attempt? graded by the database */
+function attemptOk(a,qid){
+  const r=a.results;
+  if(r&&Object.prototype.hasOwnProperty.call(r,qid))return !!r[qid];
+  const q=D.Q.get(qid);
+  return hasKey(q)?isRight(q,(a.answers||{})[qid]):false;
 }
-const figImg=(q,key,cls)=>`<img class="${cls}" data-fig="${esc(key)}" data-sk="${esc(q.skill)}" alt="Figure">`;
+const SOL_PENDING=new Set();
+async function loadSolutions(id){
+  if(SOL_DONE.has(id)||SOL_PENDING.has(id))return;
+  SOL_PENDING.add(id);
+  const {data,error}=await sb.rpc('attempt_solutions',{p_attempt_id:id});
+  SOL_PENDING.delete(id);
+  if(error)SOL_ERR.set(id,errMsg(error));else{addSolutions(data);SOL_DONE.add(id);}
+  if(view.name==='attempt'&&view.p&&view.p.id===id)render();
+}
+function retrySolutions(id){SOL_DONE.delete(id);SOL_ERR.delete(id);render();}
+/* ---------- figures: private Storage bucket, short-lived signed URLs ----------
+   A figure's key is its path in the "figures" bucket (e.g. q/<uuid>.png).
+   Storage signs a URL only if the rules in supabase/setup/05_figures_storage.sql
+   allow it: tutor = every image, student = images of their opened quizzes. */
+const FIG_BUCKET='figures',FIG_TTL=300;          // signed URLs live 5 minutes
+const FIG_TYPES={'image/png':'png','image/jpeg':'jpg','image/webp':'webp'},FIG_MAX=2*1024*1024;
+const FIGURL=new Map();                          // key -> {url, exp}
+const figImg=(q,key,cls)=>`<img class="${cls}" data-fig="${esc(key)}" alt="Figure">`;
+async function signFigs(keys){
+  const now=Date.now();
+  const need=[...new Set(keys)].filter(k=>{const c=FIGURL.get(k);return !c||c.exp<now+60e3;});
+  if(need.length){
+    const {data,error}=await sb.storage.from(FIG_BUCKET).createSignedUrls(need,FIG_TTL);
+    if(!error)(data||[]).forEach(d=>{if(d&&d.signedUrl&&!d.error)FIGURL.set(d.path,{url:d.signedUrl,exp:now+FIG_TTL*1000});});
+  }
+  return keys.map(k=>(FIGURL.get(k)||{}).url||null);
+}
 function loadFigs(root){
-  (root||document).querySelectorAll('img[data-fig]:not([src])').forEach(el=>{
-    figPack(el.dataset.sk).then(m=>{
-      const src=m[el.dataset.fig];
-      if(!src){el.outerHTML='<span class="figmiss">Figure not available</span>';return;}
-      el.onload=()=>{el.style.width=Math.round(el.naturalWidth/(el.classList.contains('cfig')?1.5:1.9))+'px';};
-      el.src=src;
-    });
-  });
+  const els=[...(root||document).querySelectorAll('img[data-fig]:not([src])')];
+  if(!els.length||!sb)return;
+  signFigs(els.map(el=>el.dataset.fig)).then(urls=>els.forEach((el,i)=>{
+    if(!urls[i]){el.outerHTML='<span class="figmiss">Figure not available</span>';return;}
+    el.onload=()=>{el.style.width=Math.round(el.naturalWidth/(el.classList.contains('cfig')?1.5:1.9))+'px';};
+    el.src=urls[i];
+  }));
+}
+/* tutor only: Storage refuses uploads from anyone else */
+async function uploadFig(file){
+  const ext=FIG_TYPES[file.type];
+  if(!ext)throw new Error(file.name+': use a PNG, JPEG or WebP image.');
+  if(file.size>FIG_MAX)throw new Error(file.name+': larger than 2 MB.');
+  const key='q/'+crypto.randomUUID()+'.'+ext;
+  const {error}=await sb.storage.from(FIG_BUCKET).upload(key,file,{contentType:file.type,upsert:false});
+  if(error)throw error;
+  return key;
+}
+async function uploadFigs(input){
+  const files=[...input.files];input.value='';
+  const out=$('figup');if(!files.length||!out)return;
+  out.textContent='Uploading…';
+  const rows=[];
+  for(const f of files){
+    try{rows.push(`<div><span class="mono">${esc(await uploadFig(f))}</span> ← ${esc(f.name)}</div>`);}
+    catch(e){rows.push(`<div style="color:var(--red)">${esc(errMsg(e))}</div>`);}
+  }
+  out.innerHTML=rows.join('')+`<div class="muted" style="margin-top:4px">Put a key in a question's "image" (or "choice_images") field in an import file, or use "Set figure" on a question below.</div>`;
+}
+async function setQFig(id,input){
+  const f=input.files[0];input.value='';if(!f)return;
+  try{
+    const key=await uploadFig(f);
+    const {error}=await sb.from('questions').update({image:key}).eq('id',id);if(error)throw error;
+    D.Q.get(id).image=key;toast('Figure saved.');
+    const b=document.querySelector(`.abody[data-q="${id}"]`);if(b)fillQBody(b);
+  }catch(e){toast(errMsg(e),5000);}
 }
 function stemHtml(q){
   const img=q.image?`<span class="figwrap">${figImg(q,q.image,'qfig')}</span>`:'';
@@ -170,11 +241,13 @@ async function loadData(){
   D.Q=new Map(questions.map(q=>[q.id,q]));
   D.attempts=attempts;
   if(ME.role==='tutor'){
-    const [access,profiles,settings]=await Promise.all([
+    const [access,profiles,settings,keys]=await Promise.all([
       fetchAll('access',{order:'quiz_id'}),
       fetchAll('profiles',{order:'created_at'}),
-      sb.from('settings').select('*').eq('id',1).maybeSingle()
+      sb.from('settings').select('*').eq('id',1).maybeSingle(),
+      fetchAll('question_keys',{order:'question_id'})   // answers + solutions: tutor only (RLS)
     ]);
+    keys.forEach(k=>{const q=D.Q.get(k.question_id);if(q)Object.assign(q,keyFields(k));});
     D.access=access;
     D.students=profiles.filter(p=>p.role==='student');
     if(settings.data)D.settings={...D.settings,...settings.data};
@@ -273,7 +346,7 @@ async function boot(){
 async function enter(user){
   $('app').innerHTML='<div class="boot">Loading your workspace…</div>';
   const {data,error}=await sb.from('profiles').select('*').eq('id',user.id).maybeSingle();
-  if(error||!data){go('fatal',{msg:error?errMsg(error):'No profile found for this account. Was schema.sql run before creating the account?'});return;}
+  if(error||!data){go('fatal',{msg:error?errMsg(error):'No profile found for this account. Were the files in supabase/setup/ run before creating the account? See GUIDE.md, step 2.'});return;}
   ME=data;
   OPEN=new Set(lsGet(openKey(),[]));
   await loadData();
@@ -292,7 +365,7 @@ async function signOut(){
 
 VIEWS.noconfig=()=>`<div class="card" style="max-width:560px;margin:0 auto">
   <div class="eyebrow">Setup needed</div><h2 style="font-size:24px">Site not connected yet</h2>
-  <p class="muted">Fill in <span class="mono">config.js</span> with your Supabase URL and anon key (see GUIDE.md, step 3), then reload.</p></div>`;
+  <p class="muted">Fill in <span class="mono">config.js</span> with your Supabase URL and anon key (see GUIDE.md, step 4), then reload.</p></div>`;
 VIEWS.fatal=({msg})=>`<div class="card" style="max-width:600px;margin:0 auto">
   <div class="eyebrow" style="color:var(--red)">Error</div><h2 style="font-size:24px">Could not load</h2>
   <p class="tiny mono" style="color:var(--red);white-space:pre-wrap">${esc(msg)}</p>
@@ -327,7 +400,7 @@ VIEWS.setup=()=>`<div class="card" style="max-width:480px;margin:0 auto">
   <p class="tiny muted">This page only appears once, while no tutor exists. Every account created afterwards is a student account.</p>
   <label class="fld"><span class="lb">Display name</span><input type="text" id="tn" value="${esc(CONF.TUTOR_NAME||'')}"></label>
   <label class="fld"><span class="lb">Username (used to sign in)</span><input type="text" id="tu" autocapitalize="none" placeholder="thomas"></label>
-  <label class="fld"><span class="lb">Password (8+ characters)</span><input type="password" id="tp1" autocomplete="new-password"></label>
+  <label class="fld"><span class="lb">Password (${PW_MIN}+ characters)</span><input type="password" id="tp1" autocomplete="new-password"></label>
   <label class="fld"><span class="lb">Repeat password</span><input type="password" id="tp2" autocomplete="new-password"></label>
   <div id="terr" class="tiny" style="color:var(--red);min-height:19px;font-weight:600"></div>
   <button class="btn go wide" id="tbtn" onclick="doSetup()">Create tutor account</button></div>`;
@@ -335,11 +408,13 @@ async function doSetup(){
   const name=$('tn').value.trim(),u=slug($('tu').value),p1=$('tp1').value,p2=$('tp2').value;
   const err=m=>{$('terr').textContent=m;};
   if(!name||!u)return err('Name and username are required.');
-  if(p1.length<8)return err('Use at least 8 characters.');
+  if(p1.length<PW_MIN)return err(`Use at least ${PW_MIN} characters.`);
   if(p1!==p2)return err('The two passwords differ.');
   busy($('tbtn'),true,'Creating…');
   const {data,error}=await sb.auth.signUp({email:toEmail(u),password:p1,options:{data:{name,role:'tutor'}}});
-  if(error){busy($('tbtn'),false);return err(error.message);}
+  if(error){busy($('tbtn'),false);return err(/not allowed|disabled/i.test(error.message)
+    ?'Sign-up is turned off in Supabase. Turn ON "Allow new users to sign up" (Authentication > Sign In / Providers), create the tutor here, then turn it OFF again.'
+    :error.message);}
   if(!data.session){busy($('tbtn'),false);return err('Account created but not signed in: turn OFF "Confirm email" in Supabase (Authentication > Sign In / Providers > Email), then sign in.');}
   await enter(data.user);
   if(ME&&ME.role!=='tutor')toast('This account was created as a student: a tutor already exists.');
@@ -347,7 +422,7 @@ async function doSetup(){
 
 function changeMyPassword(){
   modal(`<h3 style="font-size:21px;margin-bottom:16px">Change my password</h3>
-    <label class="fld"><span class="lb">New password (6+ characters)</span><input type="password" id="np1" autocomplete="new-password"></label>
+    <label class="fld"><span class="lb">New password (${PW_MIN}+ characters)</span><input type="password" id="np1" autocomplete="new-password"></label>
     <label class="fld"><span class="lb">Repeat</span><input type="password" id="np2" autocomplete="new-password"></label>
     <div id="nperr" class="tiny" style="color:var(--red);min-height:19px;font-weight:600"></div>
     <div class="row" style="justify-content:flex-end"><button class="btn ghost sm" onclick="closeModal()">Cancel</button>
@@ -355,7 +430,7 @@ function changeMyPassword(){
 }
 async function saveMyPassword(){
   const a=$('np1').value,b=$('np2').value;
-  if(a.length<6){$('nperr').textContent='At least 6 characters.';return;}
+  if(a.length<PW_MIN){$('nperr').textContent=`At least ${PW_MIN} characters.`;return;}
   if(a!==b){$('nperr').textContent='The two passwords differ.';return;}
   busy($('npbtn'),true);
   const {error}=await sb.auth.updateUser({password:a});
@@ -485,7 +560,7 @@ function accessiblePool(){
 function mistakePool(){
   const last=new Map();
   D.attempts.filter(a=>a.student_id===ME.id).slice().sort((a,b)=>a.created_at<b.created_at?-1:a.created_at>b.created_at?1:a.id-b.id)
-    .forEach(a=>{const ans=a.answers||{};(a.question_ids||[]).forEach(qid=>{const q=D.Q.get(qid);if(q)last.set(qid,isRight(q,ans[qid]));});});
+    .forEach(a=>{(a.question_ids||[]).forEach(qid=>{if(D.Q.get(qid))last.set(qid,attemptOk(a,qid));});});
   const open=new Set(D.quizzes.flatMap(q=>q.question_ids));
   return [...last].filter(([id,ok])=>!ok&&open.has(id)).map(([id])=>D.Q.get(id))
     .sort((a,b)=>SKILL_ORDER.indexOf(a.skill)-SKILL_ORDER.indexOf(b.skill)||LEVELS.indexOf(a.difficulty)-LEVELS.indexOf(b.difficulty)||a.id-b.id);
@@ -726,20 +801,30 @@ async function submitRun(force){
   if(!force&&missing>0&&!confirm(`${missing} question${missing>1?'s are':' is'} unanswered. Submit anyway?`))return;
   if(RUN.timerId)clearInterval(RUN.timerId);
   const btn=$('subbtn');busy(btn,true,'Saving…');
-  const score=RUN.questions.filter(q=>isRight(q,RUN.answers[q.id])).length;
-  const row={student_id:ME.id,quiz_id:RUN.quizId,title:RUN.title,question_ids:RUN.questions.map(q=>q.id),
-    answers:RUN.answers,flags:RUN.flags,score,total:RUN.questions.length,timed:RUN.timed};
-  const {data,error}=await sb.from('attempts').insert(row).select().single();
+  // The database grades the attempt, saves it and returns its solutions.
+  const {data,error}=await sb.rpc('submit_attempt',{p_quiz_id:RUN.quizId,p_title:RUN.title,
+    p_question_ids:RUN.questions.map(q=>q.id),p_answers:RUN.answers,p_flags:RUN.flags,p_timed:!!RUN.timed});
   if(error){busy(btn,false);toast('Could not save: '+errMsg(error)+' — try again.',5000);return;}
-  D.attempts.push(data);
+  const att=data.attempt;
+  addSolutions(data.solutions);SOL_DONE.add(att.id);
+  D.attempts.push(att);
   RUN=null;saveRun();
-  go('attempt',{id:data.id,fresh:true});
+  go('attempt',{id:att.id,fresh:true});
 }
 
 /* ============================================================
    ATTEMPT REVIEW
 ============================================================ */
 let REVIEW_FILTER='all';
+/* students: fetch this attempt's solutions once; '' when ready (tutor: always ready) */
+function solState(a){
+  if(ME.role==='tutor')return '';
+  if(SOL_ERR.has(a.id))return `<div class="empty">Could not load the solutions: ${esc(SOL_ERR.get(a.id))}
+    <div style="margin-top:10px"><button class="btn ghost sm" onclick="retrySolutions(${a.id})">Try again</button></div></div>`;
+  if(SOL_DONE.has(a.id))return '';
+  after(()=>loadSolutions(a.id));
+  return '<div class="empty">Loading the worked solutions…</div>';
+}
 VIEWS.attempt=({id,fresh,back})=>{
   const a=D.attempts.find(x=>x.id===id);
   if(!a)return `<div class="empty">Attempt not found.</div>`;
@@ -747,7 +832,7 @@ VIEWS.attempt=({id,fresh,back})=>{
   const flags=a.flags||{},ans=a.answers||{};
   const show=(q,i)=>{
     const qid=a.question_ids[i];
-    if(REVIEW_FILTER==='wrong')return !q||!isRight(q,ans[qid]);
+    if(REVIEW_FILTER==='wrong')return !q||!attemptOk(a,qid);
     if(REVIEW_FILTER==='flag')return !!flags[qid];
     return true;
   };
@@ -763,13 +848,13 @@ VIEWS.attempt=({id,fresh,back})=>{
       <div style="text-align:right"><div class="scorebig" style="color:${r>=.8?'var(--green)':r>=.5?'var(--amber)':'var(--red)'}">${a.score}/${a.total}</div>
         <div class="tiny mono muted">${pct(a.score,a.total)}%</div></div></div>
       <div class="strip" style="margin-top:16px">${a.question_ids.map((qid,i)=>{
-        const q=D.Q.get(qid),ok=q&&isRight(q,ans[qid]);
+        const q=D.Q.get(qid),ok=q&&attemptOk(a,qid);
         return `<button class="dot ${ok?'ok':'ko'} ${flags[qid]?'flagged':''}" onclick="jumpTo(${qid})">${i+1}</button>`;}).join('')}</div>
       ${fresh&&nf?`<p class="tiny muted" style="margin:14px 0 0">You flagged ${nf} question${nf>1?'s':''}. ${esc(TUTOR)} will see ${nf>1?'them':'it'}.</p>`:''}
       ${fresh?`<div class="row" style="margin-top:16px">${a.quiz_id?`<button class="btn ghost sm" onclick="go('pre',{quizId:${a.quiz_id}})">Retake</button>`:''}${!a.quiz_id&&/^Mixed Hard/.test(a.title)?`<button class="btn ghost sm" onclick="go('special',{kind:'hard'})">New Mixed Hard</button>`:''}${!a.quiz_id&&/^My mistakes/.test(a.title)&&mistakePool().length?`<button class="btn ghost sm" onclick="go('special',{kind:'mistakes'})">My mistakes (${mistakePool().length} left)</button>`:''}<button class="btn go sm" onclick="home()">Back to dashboard</button></div>`:''}
     </div>
     <div class="chips" style="margin-bottom:16px">${[['all','All questions'],['wrong','Mistakes only'],['flag','Flagged']].map(([k,l])=>`<button class="chip ${REVIEW_FILTER===k?'on':''}" onclick="REVIEW_FILTER='${k}';render()">${l}</button>`).join('')}</div>
-    ${qs.map((q,i)=>show(q,i)?qBlock(q,i,{review:true,given:ans[a.question_ids[i]],flag:!!flags[a.question_ids[i]],readonly:true}):'').join('')||'<div class="empty">Nothing to show with this filter.</div>'}`;
+    ${solState(a)||qs.map((q,i)=>show(q,i)?qBlock(withKey(q),i,{review:true,given:ans[a.question_ids[i]],flag:!!flags[a.question_ids[i]],readonly:true}):'').join('')||'<div class="empty">Nothing to show with this filter.</div>'}`;
 };
 
 /* ============================================================
@@ -813,13 +898,24 @@ function aStudents(){
       <button class="btn go sm" onclick="addStudent()">Add student</button></div>
     <div class="stack">${cards}</div>`;
 }
-const WORDS=['maple','tiger','comet','delta','orbit','pixel','lemon','river','cedar','sigma','prism','vector','falcon','ember','quartz','lotus'];
-const genPw=()=>WORDS[Math.floor(Math.random()*WORDS.length)]+'-'+(10+Math.floor(Math.random()*90))+WORDS[Math.floor(Math.random()*WORDS.length)].slice(0,3);
+/* Generated passwords: 4 random words from wordlist.js (1,295 words) and 2
+   digits, drawn with crypto.getRandomValues (about 48 bits), e.g.
+   "acorn-blot-crust-dove07". Never logged or stored: shown once to the tutor. */
+function randInt(n){                             // uniform 0..n-1, no modulo bias
+  const lim=Math.floor(0x100000000/n)*n,b=new Uint32Array(1);
+  do{crypto.getRandomValues(b);}while(b[0]>=lim);
+  return b[0]%n;
+}
+function genPw(){
+  const W=window.SAT_WORDS||[];
+  if(W.length<1000)throw new Error('Password word list missing: is wordlist.js loaded?');
+  return [0,1,2,3].map(()=>W[randInt(W.length)]).join('-')+String(randInt(100)).padStart(2,'0');
+}
 function addStudent(){
   modal(`<h3 style="font-size:21px;margin-bottom:16px">Add a student</h3>
     <label class="fld"><span class="lb">First name</span><input type="text" id="sName" oninput="$('sUser').value=slug(this.value)"></label>
     <label class="fld"><span class="lb">Username (what they type to sign in)</span><input type="text" id="sUser" autocapitalize="none"></label>
-    <label class="fld"><span class="lb">Password (6+ characters)</span><input type="text" id="sPw" value="${genPw()}"></label>
+    <label class="fld"><span class="lb">Password (${PW_MIN}+ characters)</span><input type="text" id="sPw" value="${genPw()}"></label>
     <div id="serr" class="tiny" style="color:var(--red);min-height:19px;font-weight:600"></div>
     <div class="row" style="justify-content:flex-end"><button class="btn ghost sm" onclick="closeModal()">Cancel</button>
       <button class="btn go sm" id="sbtn" onclick="createStudent()">Create</button></div>`);
@@ -829,18 +925,20 @@ async function createStudent(){
   const name=$('sName').value.trim(),user=slug($('sUser').value),pw=$('sPw').value.trim();
   const err=m=>{$('serr').textContent=m;};
   if(!name||!user)return err('Name and username are required.');
-  if(pw.length<6)return err('Password: at least 6 characters.');
+  if(pw.length<PW_MIN)return err(`Password: at least ${PW_MIN} characters.`);
   busy($('sbtn'),true,'Creating…');
-  // separate client so the tutor stays signed in
-  const tmp=window.supabase.createClient(CONF.SUPABASE_URL,CONF.SUPABASE_ANON_KEY,
-    {auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false,storageKey:'satm-tmp'}});
-  const {data,error}=await tmp.auth.signUp({email:toEmail(user),password:pw,options:{data:{name}}});
-  if(error){busy($('sbtn'),false);return err(/registered|exists/i.test(error.message)?'This username is already taken.':error.message);}
-  if(data.user&&Array.isArray(data.user.identities)&&!data.user.identities.length){busy($('sbtn'),false);return err('This username is already taken.');}
-  const {data:prof}=await sb.from('profiles').select('*').eq('id',data.user.id).maybeSingle();
+  // The create-student Edge Function checks that we are the tutor, then
+  // creates the account with the admin API (public sign-up is closed).
+  const {data,error}=await sb.functions.invoke('create-student',{body:{name,username:user,password:pw}});
+  if(error){
+    let msg=errMsg(error);
+    try{const b=await error.context.json();msg=b.code==='username_taken'?'This username is already taken.':(b.error||msg);}catch(_){}
+    busy($('sbtn'),false);return err(msg);
+  }
+  const {data:prof}=await sb.from('profiles').select('*').eq('id',data.id).maybeSingle();
   if(prof){D.students.push(prof);}
   else{await loadData();}
-  showCredentials(name,user,pw,data.user.id);
+  showCredentials(name,user,pw,data.id);
 }
 function showCredentials(name,user,pw,id){
   const url=location.origin+location.pathname;
@@ -862,14 +960,14 @@ async function tglMix(id,node){
 function resetPw(id){
   const s=D.students.find(x=>x.id===id);
   modal(`<h3 style="font-size:21px;margin-bottom:16px">New password for ${esc(s.name)}</h3>
-    <label class="fld"><span class="lb">Password (6+ characters)</span><input type="text" id="rpw" value="${genPw()}"></label>
+    <label class="fld"><span class="lb">Password (${PW_MIN}+ characters)</span><input type="text" id="rpw" value="${genPw()}"></label>
     <div id="rerr" class="tiny" style="color:var(--red);min-height:19px;font-weight:600"></div>
     <div class="row" style="justify-content:flex-end"><button class="btn ghost sm" onclick="closeModal()">Cancel</button>
       <button class="btn go sm" id="rbtn" onclick="doResetPw('${id}')">Save</button></div>`);
 }
 async function doResetPw(id){
   const pw=$('rpw').value.trim();
-  if(pw.length<6){$('rerr').textContent='At least 6 characters.';return;}
+  if(pw.length<PW_MIN){$('rerr').textContent=`At least ${PW_MIN} characters.`;return;}
   busy($('rbtn'),true);
   const {error}=await sb.rpc('set_student_password',{student:id,new_password:pw});
   if(error){busy($('rbtn'),false);$('rerr').textContent=errMsg(error);return;}
@@ -965,7 +1063,7 @@ VIEWS.student=({id})=>{
   const att=D.attempts.filter(a=>a.student_id===id);
   const bySkill=SKILL_ORDER.map(k=>{
     let t=0,ok=0;
-    att.forEach(a=>a.question_ids.forEach(qid=>{const q=D.Q.get(qid);if(q&&q.skill===k){t++;if(isRight(q,(a.answers||{})[qid]))ok++;}}));
+    att.forEach(a=>a.question_ids.forEach(qid=>{const q=D.Q.get(qid);if(q&&q.skill===k){t++;if(attemptOk(a,qid))ok++;}}));
     return {k,t,ok};
   }).filter(x=>x.t);
   const tree=buildTree(quizzes);
@@ -1105,8 +1203,11 @@ function aBank(){
   const list=BANK_SKILL?qs.filter(q=>q.skill===BANK_SKILL).sort((a,b)=>LEVELS.indexOf(a.difficulty)-LEVELS.indexOf(b.difficulty)||(a.tag||'').localeCompare(b.tag||'')||a.id-b.id):[];
   const nFig=qs.filter(q=>q.image||(q.choice_images&&q.choice_images.length)).length;
   return `<div class="row between" style="margin-bottom:14px"><h2 style="font-size:23px">Question bank · ${qs.length}</h2>
-      <label class="btn go sm" style="display:inline-block">Import JSON files<input type="file" multiple accept=".json,application/json" style="display:none" onchange="importFile(this)"></label></div>
-    <p class="tiny muted">Select one or several question files at once (one file per skill). Each question carries its College Board ID: importing a file again updates those questions instead of duplicating them. New questions are added to the matching quizzes. ${nFig} questions have a figure; figures are served from the <span class="mono">figures/</span> folder of the site.</p>
+      <div class="row" style="gap:8px">
+        <label class="btn ghost sm" style="display:inline-block">Upload images<input type="file" multiple accept="image/png,image/jpeg,image/webp" style="display:none" onchange="uploadFigs(this)"></label>
+        <label class="btn go sm" style="display:inline-block">Import JSON files<input type="file" multiple accept=".json,application/json" style="display:none" onchange="importFile(this)"></label></div></div>
+    <p class="tiny muted">Select one or several question files at once (one file per skill). Each question carries its College Board ID: importing a file again updates those questions instead of duplicating them. New questions are added to the matching quizzes. ${nFig} questions have a figure. Figures are stored privately: students only see those of the quizzes you opened for them. Upload only original images (PNG, JPEG or WebP, 2 MB max).</p>
+    <div id="figup" class="tiny" style="margin-bottom:6px"></div>
     <div id="impst" class="tiny mono" style="min-height:18px;margin-bottom:6px"></div>
     <table class="grid"><tr><th>Skill (click to browse)</th><th>Easy</th><th>Medium</th><th>Hard</th><th>Total</th></tr>${rows}</table>
     ${BANK_SKILL?`<div class="row between"><div class="sect">${esc(skillName(BANK_SKILL))} · ${list.length}</div><button class="link" onclick="BANK_SKILL='';render()">Close</button></div>
@@ -1119,8 +1220,14 @@ document.addEventListener('toggle',e=>{
   const t=e.target;
   if(!(t instanceof HTMLDetailsElement)||!t.open)return;
   const b=t.querySelector(':scope>.abody[data-q]');
-  if(b&&!b.innerHTML){b.innerHTML=qBlock(D.Q.get(Number(b.dataset.q)),0,{review:true,given:null,readonly:true}).replace('Question 1','Preview');typeset(b);}
+  if(b&&!b.innerHTML)fillQBody(b);
 },true);
+function fillQBody(b){
+  const q=D.Q.get(Number(b.dataset.q));if(!q)return;
+  b.innerHTML=`<div class="row" style="justify-content:flex-end;margin-bottom:8px"><label class="link" style="font-size:12px;cursor:pointer">${q.image?'Replace figure':'Set figure'}<input type="file" accept="image/png,image/jpeg,image/webp" style="display:none" onchange="setQFig(${q.id},this)"></label></div>`
+    +qBlock(q,0,{review:true,given:null,readonly:true}).replace('Question 1','Preview');
+  typeset(b);
+}
 function normQuestion(q){
   const strArr=a=>Array.isArray(a)&&a.length?a.map(String):null;
   return {cb_id:q.cb_id?String(q.cb_id):null,skill:q.skill,difficulty:q.difficulty,type:q.type,stem:q.stem,
@@ -1157,19 +1264,34 @@ async function importFile(input){
   if(!confirm(`${fl}: ${nNew} new question${nNew>1?'s':''}${nUpd?`, ${nUpd} updated`:''}. Import?${bad.length?` (${bad.length} invalid rows will be skipped)`:''}`)){input.value='';return;}
   try{
     st.textContent='Uploading questions…';
+    // questions (what students may read) and question_keys (answers, tutor only) are saved separately
+    const qOnly=r=>{const o={...r};KEY_FIELDS.forEach(f=>delete o[f]);return o;};
+    const keys=[];
     const saved=[];
     for(let i=0;i<ups.length;i+=300){
-      const {data,error}=await sb.from('questions').upsert(ups.slice(i,i+300),{onConflict:'cb_id'}).select();
+      const part=ups.slice(i,i+300);
+      const {data,error}=await sb.from('questions').upsert(part.map(qOnly),{onConflict:'cb_id'}).select();
       if(error)throw error;saved.push(...data);
+      const idByCb=new Map(data.map(q=>[q.cb_id,q.id]));
+      part.forEach(r=>{const id=idByCb.get(r.cb_id);if(id!=null)keys.push({question_id:id,...keyFields(r)});});
     }
-    if(ins.length)saved.push(...await insertBatches('questions',ins));
+    if(ins.length){
+      const rows=await insertBatches('questions',ins.map(qOnly));   // returned in the order sent
+      rows.forEach((q,i)=>keys.push({question_id:q.id,...keyFields(ins[i])}));
+      saved.push(...rows);
+    }
+    st.textContent='Saving answers…';
+    for(let i=0;i<keys.length;i+=300){
+      const {error}=await sb.from('question_keys').upsert(keys.slice(i,i+300),{onConflict:'question_id'});
+      if(error)throw error;
+    }
     const fresh=saved.filter(q=>!(q.cb_id&&byCb.has(q.cb_id)));
     st.textContent='Placing them into quizzes…';
     if(!D.quizzes.length)await insertBatches('quizzes',cutAll(saved),false);
     else if(fresh.length)await placeIntoQuizzes(fresh);
     await loadData();
     st.textContent='';toast(`Imported: ${fresh.length} new, ${saved.length-fresh.length} updated.`);render();
-  }catch(e){st.textContent='Error: '+errMsg(e)+(/cb_id|tag|choice_images|column/i.test(errMsg(e))?' (did you run supabase/migration_2026_10.sql?)':'');await loadData();}
+  }catch(e){st.textContent='Error: '+errMsg(e)+(/cb_id|tag|choice_images|column/i.test(errMsg(e))?' (did you run every file in supabase/setup/? See GUIDE.md, step 2)':'');await loadData();}
   input.value='';
 }
 /* add new questions to the last quiz of their series (same skill, level and type) while it has room */
@@ -1217,7 +1339,7 @@ function aReview(){
   const recent=D.attempts.slice().sort((a,b)=>b.created_at<a.created_at?-1:1).slice(0,40);
   return `<h2 style="font-size:23px;margin-bottom:6px">Flagged questions · ${flagged.length}</h2>
     <p class="tiny muted" style="margin-top:0">Questions students marked for your next session.</p>
-    ${flagged.length?flagged.map(({a,qid})=>{const q=D.Q.get(qid);const ok=q&&isRight(q,(a.answers||{})[qid]);
+    ${flagged.length?flagged.map(({a,qid})=>{const q=D.Q.get(qid);const ok=q&&attemptOk(a,qid);
       return `<div class="card flat" style="padding:12px 16px;margin-bottom:10px"><div class="row between">
         <div style="min-width:0;flex:1"><b>${esc(name(a.student_id))}</b> <span class="tiny muted mono">· ${esc(a.title)} · ${fmtDate(a.created_at)}</span>
         <div class="tiny" style="margin-top:4px">${q?lvlTag(q.difficulty)+' '+esc(stemText(q).slice(0,140)):'(question deleted)'}</div></div>
