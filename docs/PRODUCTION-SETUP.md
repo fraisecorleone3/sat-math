@@ -9,7 +9,7 @@ Function, Supabase settings or anything production needs is added to the
 change log at the end, with what production has to do for it. A step that is
 not in this file is not needed.
 
-Last updated: 2026-12-22.
+Last updated: 2026-12-23.
 
 ---
 
@@ -70,6 +70,8 @@ supabase/functions/create-student/
 supabase/config.toml
 scripts/upload-figure-packs.mjs
 ```
+
+(`supabase/extras/` includes `make_tutor.sql`, used to add a second tutor.)
 
 Do **not** take these. They are William's development safeguards and
 point to his test project:
@@ -152,12 +154,12 @@ In the SQL Editor of the live project (or `npx supabase db query
 
 ## 5. Update the database **[LIVE]**
 
-Run every file in `supabase/setup/`, **01 to 08, in number order**, one at a
+Run every file in `supabase/setup/`, **01 to 10, in number order**, one at a
 time. Each must succeed before the next. In the SQL Editor: paste, Run, expect
 "Success". Or:
 
 ```bash
-for f in supabase/setup/0*.sql; do
+for f in supabase/setup/[01]*.sql; do
   npx supabase db query --remote=<live-ref> --yes -f "$f" || break
 done
 ```
@@ -171,6 +173,9 @@ Notes:
   answers.
 - File 03 sees that a tutor exists and closes the "first tutor" sign-up for
   good.
+- File 10 fills `skill_stats` from the attempts that already exist.
+- The pattern `[01]*.sql` takes 01 to 10 in order and leaves out
+  `99_check_rules.sql`. (The older `0*.sql` would miss file 10.)
 - If a file fails: stop. Do not run the next ones. Every file is safe to run
   again once the cause is fixed. Report the error.
 
@@ -296,6 +301,66 @@ every 3 months (section 7).
 Newest first. Each entry says what changed in the fork and what production
 must do. Steps above always describe the full current procedure; this list
 says what is new since an earlier run.
+
+### 2026-12-23: "we suggest you work on this"
+
+- New `supabase/setup/10_suggestions.sql`:
+  - `skill_stats`: mastery per student and skill, recalculated by a trigger
+    on `attempts` (formula at the top of the file); filled for existing
+    attempts when the file runs;
+  - `attempts.times` and `save_attempt_times()`: seconds each question was
+    on screen, saved once by the student after submitting;
+  - `profiles.suggest_on` / `suggest_skill`: the tutor turns the bubble off
+    or pins a skill (own students only);
+  - `suggestions` log, `log_suggestion()`, `suggestion_event()`.
+  Students and tutors can only read these tables, with the same separation
+  as 09.
+- `app.js`: the bubble on the student's dashboard (a practice set of up to
+  10 questions on the weakest skill, from quizzes already open to them),
+  time on screen per question, and a "Suggestion bubble" section plus
+  Mastery and Avg time columns on the tutor's Progress page.
+- `99_check_rules.sql`: the new tables, policies, functions, columns and
+  trigger. New test `scripts/test-suggestions.mjs`.
+- The setup loop pattern is now `supabase/setup/[01]*.sql` (step 5);
+  `0*.sql` would skip file 10.
+- **Production must, in this order:**
+  1. Take the changed files (step 2 paths: `app.js`, `supabase/setup/`,
+     docs).
+  2. Run every file of `supabase/setup/`, 01 to 10, with the new loop
+     pattern (step 5). **Before** publishing `app.js`: the new site needs
+     file 10 for the bubble (without it, it works but shows no bubble).
+  3. Run `99_check_rules.sql`: every row `true`.
+  4. Commit and push the files to Thomas's `main` (step 8.3 only; nothing
+     else of step 8).
+
+### 2026-12-23: two tutors, each with their own students
+
+- New `supabase/setup/09_multi_tutor.sql`: `profiles.tutor_id`; a tutor sees
+  and manages only their own students (profiles, opened quizzes, results,
+  solutions, password resets, deleting). Questions, answers, images, quizzes
+  and settings stay shared. Existing students go to the oldest tutor
+  (Thomas). Changed: `01` (no longer overwrites `delete_student`), `08`
+  (`tutor_id` locked like `role`), `99_check_rules.sql` (at least one tutor,
+  every student has a tutor, new function checks).
+- New `supabase/extras/make_tutor.sql` and `scripts/test-multi-tutor.mjs`.
+  No change to the site's code, the function or Supabase settings.
+- **Production must:**
+  1. Take the changed files (step 2 paths; they include all of the above).
+  2. Run every file of `supabase/setup/`, 01 to 09, in order (step 5); all
+     are safe to run again.
+  3. Run `99_check_rules.sql`: every row `true`.
+  4. To add William as a tutor: Thomas creates his account on the site, then
+     block A of `supabase/extras/make_tutor.sql` in the SQL Editor. Run
+     `99_check_rules.sql` again.
+
+### 2026-12-23: production is live on this version
+
+- William ran `docs/GO-LIVE-COMMANDS.md` steps 1 to 9 on the live project
+  (step 3, the backup, was skipped: Docker could not run on that computer,
+  so there is no copy of the database from before the migration). All eight setup files succeeded; 380 PNG images
+  uploaded, none missing; `99_check_rules.sql`: every row `ok = true`.
+- From now on, production changes follow the change log: run only what an
+  entry newer than this one asks for. Start weekly backups (`BACKUP.md`).
 
 ### 2026-12-22: image upload without the tutor password
 

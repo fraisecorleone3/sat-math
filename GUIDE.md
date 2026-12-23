@@ -31,7 +31,7 @@ Two rules that matter all the way through:
 3. Click **Create new project** and wait until it says the project is ready
    (a minute or two).
 
-## Step 2. Create the database (8 files, in order)
+## Step 2. Create the database (10 files, in order)
 
 The database is built by the files in the folder **`supabase/setup/`** of the
 repository. Run them **one at a time, in number order**:
@@ -46,8 +46,10 @@ repository. Run them **one at a time, in number order**:
 | 6 | `06_hide_answers.sql` | Answers stay hidden until a student submits; grading happens in the database |
 | 7 | `07_password_min_10.sql` | Passwords need at least 10 characters |
 | 8 | `08_hardening.sql` | Locks roles and permissions |
+| 9 | `09_multi_tutor.sql` | Several tutors possible, each seeing only their own students |
+| 10 | `10_suggestions.sql` | Mastery per skill and the "we suggest you work on this" bubble |
 
-For **each** file, 1 to 8:
+For **each** file, 1 to 10:
 
 1. On GitHub, open the file and click the **Copy raw file** button (two
    overlapping squares, top right of the file).
@@ -192,6 +194,21 @@ As the tutor, on your site:
 - **Quizzes.** Open quizzes for each student. Students see only the quizzes
   you opened for them, and only their own results.
 
+### A second tutor (optional)
+
+Several tutors can share the site. They share the **questions, answers,
+images, quizzes and settings**, but each tutor sees and manages **only their
+own students** (and those students' results).
+
+1. On the site, the current tutor creates an account for the new tutor like a
+   student (**Students** > **Add student**).
+2. In Supabase > **SQL Editor**, open `supabase/extras/make_tutor.sql`, put
+   that username in block A, and click **Run**. Only the project owner does
+   this; nothing in the site can make someone a tutor.
+3. The new tutor signs out and in again. Students they create are theirs.
+
+Moving a student to another tutor is block B of the same file.
+
 ---
 
 ## Updating an existing project
@@ -227,7 +244,7 @@ The same setup from a terminal, with the Supabase CLI signed in
 (`npx supabase login`) and `<ref>` the project's reference ID:
 
 ```bash
-for f in supabase/setup/0*.sql; do
+for f in supabase/setup/[01]*.sql; do
   npx supabase db query --remote=<ref> --yes -f "$f" || break
 done
 npx supabase functions deploy create-student --no-verify-jwt --use-api --remote=<ref>
